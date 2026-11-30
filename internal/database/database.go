@@ -811,6 +811,7 @@ LEFT JOIN
 	bundles_requirements ON bundles.id = bundles_requirements.bundle_id
 LEFT JOIN
     sources ON bundles_requirements.source_id = sources.id
+ORDER BY bundles.id, sources.name, bundles_requirements.path, bundles_requirements.prefix, secrets.name
 `, bundles)
 
 		rows, err := txn.QueryContext(ctx, query, args...)
@@ -1108,6 +1109,7 @@ LEFT JOIN
 LEFT JOIN
     sources AS required_sources ON required_sources.id = sources_requirements.requirement_id
 WHERE (sources_secrets.ref_type = 'git_credentials' OR sources_secrets.ref_type IS NULL)
+ORDER BY sources.id, required_sources.name, sources_requirements.path, sources_requirements.prefix, secrets.name
 `, sources)
 
 		rows, err := txn.QueryContext(ctx, query, args...)
@@ -1643,6 +1645,7 @@ LEFT JOIN
 	stacks_requirements ON stacks.id = stacks_requirements.stack_id
 LEFT JOIN
 	sources ON sources.id = stacks_requirements.source_id
+ORDER BY stacks.id, sources.name, stacks_requirements.path, stacks_requirements.prefix
 `, stacks)
 		rows, err := txn.QueryContext(ctx, query, args...)
 		if err != nil {
