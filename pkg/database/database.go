@@ -325,3 +325,10 @@ func (d *Database) UpsertTenantWithPrincipal(ctx context.Context, tenantName, pr
 func (d *Database) UpsertTenantWithPrincipalTx(ctx context.Context, tx *sql.Tx, tenantName, principalID, role string) error {
 	return d.db.UpsertTenantAndPrincipalTx(ctx, tx, tenantName, principalID, role)
 }
+
+// DeleteTenantTx deletes a tenant with its principals, tokens and permissions
+// within tx. It returns ErrConflict if the tenant still owns bundles, sources,
+// stacks or secrets, and does nothing if the tenant does not exist.
+func (d *Database) DeleteTenantTx(ctx context.Context, tx *sql.Tx, tenantName string) error {
+	return d.db.DeleteTenantTx(ctx, tx, tenantName)
+}

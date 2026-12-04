@@ -122,3 +122,77 @@ func TestCascadingDeletesForPrincipalsAndResourcePermissions(t *testing.T) {
 		})
 	}
 }
+
+func TestDeleteTenantTx(t *testing.T) {
+	ctx := t.Context()
+	for databaseType, databaseConfig := range dbs.Configs(t) {
+		t.Run(databaseType, func(t *testing.T) {
+			t.Parallel()
+			var ctr testcontainers.Container
+			if databaseConfig.Setup != nil {
+				ctr = databaseConfig.Setup(t)
+				t.Cleanup(databaseConfig.Cleanup(t, ctr))
+			}
+
+			db, err := migrations.New().WithConfig(databaseConfig.Database(t, ctr).Database).WithMigrate(true).Run(ctx)
+			require.NoError(t, err)
+
+			count := func(t *testing.T, query string) int {
+				t.Helper()
+				var n int
+				require.NoError(t, db.DB().QueryRowContext(ctx, query).Scan(&n))
+				return n
+			}
+			deleteTenant := func(t *testing.T, name string) error {
+				t.Helper()
+				tx, err := db.DB().BeginTx(ctx, nil)
+				require.NoError(t, err)
+				defer tx.Rollback() //nolint:errcheck
+				if err := db.DeleteTenantTx(ctx, tx, name); err != nil {
+					return err
+				}
+				return tx.Commit()
+			}
+
+			t.Run("removes an empty tenant with its principals and tokens", func(t *testing.T) {
+				for _, name := range []string{"doomed", "bystander"} {
+					require.NoError(t, db.UpsertTenantWithPrincipal(ctx, name, "internal:"+name, "administrator"))
+					_, err := db.DB().ExecContext(ctx, "INSERT INTO tokens (name, api_key) VALUES ('internal:"+name+"', 'k')")
+					require.NoError(t, err)
+				}
+
+				require.NoError(t, deleteTenant(t, "doomed"))
+
+				assert.Equal(t, 0, count(t, "SELECT COUNT(*) FROM tenants WHERE name = 'doomed'"))
+				assert.Equal(t, 0, count(t, "SELECT COUNT(*) FROM principals WHERE id = 'internal:doomed'"))
+				assert.Equal(t, 0, count(t, "SELECT COUNT(*) FROM tokens WHERE name = 'internal:doomed'"))
+				assert.Equal(t, 1, count(t, "SELECT COUNT(*) FROM tenants WHERE name = 'bystander'"))
+				assert.Equal(t, 1, count(t, "SELECT COUNT(*) FROM tokens WHERE name = 'internal:bystander'"))
+			})
+
+			for table, insert := range map[string]string{
+				"bundles": "INSERT INTO bundles (tenant_id, name) SELECT id, 'b' FROM tenants WHERE name = 'busy-bundles'",
+				"sources": "INSERT INTO sources (tenant_id, name, repo) SELECT id, 's', 'r' FROM tenants WHERE name = 'busy-sources'",
+				"stacks":  "INSERT INTO stacks (tenant_id, name, selector) SELECT id, 's', '{}' FROM tenants WHERE name = 'busy-stacks'",
+				"secrets": "INSERT INTO secrets (tenant_id, name) SELECT id, 's' FROM tenants WHERE name = 'busy-secrets'",
+			} {
+				t.Run("refuses a tenant that still has "+table, func(t *testing.T) {
+					tenant := "busy-" + table
+					require.NoError(t, db.UpsertTenantWithPrincipal(ctx, tenant, "internal:"+tenant, "administrator"))
+					_, err := db.DB().ExecContext(ctx, insert)
+					require.NoError(t, err)
+
+					err = deleteTenant(t, tenant)
+					require.ErrorIs(t, err, database.ErrConflict)
+
+					assert.Equal(t, 1, count(t, "SELECT COUNT(*) FROM tenants WHERE name = '"+tenant+"'"))
+					assert.Equal(t, 1, count(t, "SELECT COUNT(*) FROM principals WHERE id = 'internal:"+tenant+"'"))
+				})
+			}
+
+			t.Run("is a no-op for an unknown tenant", func(t *testing.T) {
+				require.NoError(t, deleteTenant(t, "never-existed"))
+			})
+		})
+	}
+}

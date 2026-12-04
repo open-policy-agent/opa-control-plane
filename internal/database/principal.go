@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -108,6 +109,62 @@ func (db *Database) UpsertTenantAndPrincipalTx(ctx context.Context, tx *sql.Tx, 
 	}
 	if err := db.UpsertPrincipalTx(ctx, tx, Principal{Id: principalID, Role: role, Tenant: tenantName}); err != nil {
 		return fmt.Errorf("failed to upsert principal %q for tenant %q: %w", principalID, tenantName, err)
+	}
+	return nil
+}
+
+// DeleteTenantTx deletes a tenant with its principals, tokens and permissions.
+// It returns ErrConflict if the tenant still owns bundles, sources, stacks or
+// secrets, and does nothing if the tenant does not exist.
+func (db *Database) DeleteTenantTx(ctx context.Context, tx *sql.Tx, tenantName string) error {
+	if err := db.applySearchPath(ctx, tx); err != nil {
+		return err
+	}
+
+	// Lock the tenant row so the checks below hold until the delete. SQLite has
+	// no FOR UPDATE.
+	if db.kind != sqlite {
+		var id int
+		lock := "SELECT id FROM tenants WHERE name = " + db.arg(0) + " FOR UPDATE"
+		if err := tx.QueryRowContext(ctx, lock, tenantName).Scan(&id); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return fmt.Errorf("failed to lock tenant %q: %w", tenantName, err)
+		}
+	}
+
+	tenant := "(SELECT id FROM tenants WHERE name = " + db.arg(0) + ")"
+	for _, table := range []string{"bundles", "sources", "stacks", "secrets"} {
+		var n int
+		query := "SELECT COUNT(*) FROM " + table + " WHERE tenant_id = " + tenant
+		if err := tx.QueryRowContext(ctx, query, tenantName).Scan(&n); err != nil {
+			return fmt.Errorf("failed to check %s of tenant %q: %w", table, tenantName, err)
+		}
+		if n > 0 {
+			return fmt.Errorf("%w: tenant %q still has %d %s", ErrConflict, tenantName, n, table)
+		}
+	}
+
+	statements := []string{
+		"DELETE FROM resource_permissions WHERE tenant_id = " + tenant,
+		"DELETE FROM tokens WHERE name IN (SELECT id FROM principals WHERE tenant_id = " + tenant + ")",
+		"DELETE FROM principals WHERE tenant_id = " + tenant,
+		"DELETE FROM tenants WHERE name = " + db.arg(0),
+	}
+	for _, stmt := range statements {
+		// $1 is bound once; each ? needs its own value.
+		n := 1
+		if db.arg(0) == "?" {
+			n = strings.Count(stmt, "?")
+		}
+		args := make([]any, n)
+		for i := range args {
+			args[i] = tenantName
+		}
+		if _, err := tx.ExecContext(ctx, stmt, args...); err != nil {
+			return fmt.Errorf("failed to delete tenant %q: %w", tenantName, translateStoreError(err))
+		}
 	}
 	return nil
 }
