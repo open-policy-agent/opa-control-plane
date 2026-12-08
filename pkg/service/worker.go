@@ -287,6 +287,10 @@ func (w *BundleWorker) Execute(ctx context.Context) time.Time {
 		b = b.WithOptimizationLevel(w.bundleConfig.Options.Optimization.Level)
 	}
 
+	if v := w.bundleConfig.Options.RegoVersion; v != nil {
+		b = b.WithRegoVersion(*v)
+	}
+
 	if err := b.Build(ctx); err != nil {
 		w.log.Warnf("failed to build a bundle %q: %v", w.bundleConfig.Name, err)
 		return w.report(ctx, BuildStateBuildFailed, BuildPhaseBuild, resolvedRevision, startTime, err)

@@ -744,6 +744,72 @@ func intPtr(i int) *int {
 	return &i
 }
 
+func TestBundleOptionsRegoVersionParsing(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		value  string // rego_version in the bundle's options; omitted if empty
+		exp    *int
+		expErr bool
+	}{
+		{name: "not specified"},
+		{name: "v0", value: "0", exp: new(0)},
+		{name: "v1", value: "1", exp: new(1)},
+		{name: "v2", value: "2", expErr: true},
+		{name: "negative", value: "-1", expErr: true},
+		{name: "string", value: `"1"`, expErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			options := "{}"
+			if tc.value != "" {
+				options = "{rego_version: " + tc.value + "}"
+			}
+			cfg, err := config.Parse([]byte(`{bundles: {test: {options: ` + options + `}}}`))
+			if tc.expErr {
+				if err == nil || !strings.Contains(err.Error(), "configuration validation error") {
+					t.Fatalf("expected validation error, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if diff := cmp.Diff(tc.exp, cfg.Bundles["test"].Options.RegoVersion); diff != "" {
+				t.Errorf("rego_version (-want,+got):\n%s", diff)
+			}
+		})
+	}
+}
+
+func TestBundleEqualOptions(t *testing.T) {
+	bundle := func(o config.Options) *config.Bundle {
+		return &config.Bundle{Name: "b", Options: o}
+	}
+	for _, tc := range []struct {
+		name string
+		a, b config.Options
+		exp  bool
+	}{
+		{name: "empty", exp: true},
+		{
+			name: "same values, different pointers",
+			a:    config.Options{RegoVersion: new(1), Optimization: &config.Optimization{Level: 1}},
+			b:    config.Options{RegoVersion: new(1), Optimization: &config.Optimization{Level: 1}},
+			exp:  true,
+		},
+		{name: "rego version set", b: config.Options{RegoVersion: new(1)}},
+		{name: "rego version changed", a: config.Options{RegoVersion: new(0)}, b: config.Options{RegoVersion: new(1)}},
+		{name: "target changed", a: config.Options{Target: "rego"}, b: config.Options{Target: "wasm"}},
+		{name: "optimization changed", a: config.Options{Optimization: &config.Optimization{Level: 1}}, b: config.Options{Optimization: &config.Optimization{Level: 2}}},
+		{name: "no default stack mount changed", b: config.Options{NoDefaultStackMount: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if act := bundle(tc.a).Equal(bundle(tc.b)); act != tc.exp {
+				t.Errorf("expected %v, got %v", tc.exp, act)
+			}
+		})
+	}
+}
+
 func TestSourceFilesWithGlobs(t *testing.T) {
 	tests := []struct {
 		name       string

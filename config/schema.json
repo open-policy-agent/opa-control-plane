@@ -387,6 +387,14 @@
         "optimization": {
           "$ref": "#/definitions/ConfigOptimization"
         },
+        "rego_version": {
+          "maximum": 1,
+          "minimum": 0,
+          "type": [
+            "null",
+            "integer"
+          ]
+        },
         "target": {
           "enum": [
             "rego",

@@ -32,6 +32,12 @@ type contribSource struct {
 // returns the resulting bundle.
 func buildWithContributions(t *testing.T, srcs []contribSource) (*bundle.Bundle, error) {
 	t.Helper()
+	return buildWith(t, builder.New(), srcs)
+}
+
+// buildWith is buildWithContributions using the given builder.
+func buildWith(t *testing.T, b *builder.Builder, srcs []contribSource) (*bundle.Bundle, error) {
+	t.Helper()
 	root := t.TempDir()
 
 	sources := make([]*builder.Source, 0, len(srcs))
@@ -65,14 +71,14 @@ func buildWithContributions(t *testing.T, srcs []contribSource) (*bundle.Bundle,
 	}
 
 	buf := bytes.NewBuffer(nil)
-	if err := builder.New().WithSources(sources).WithOutput(buf).Build(t.Context()); err != nil {
+	if err := b.WithSources(sources).WithOutput(buf).Build(t.Context()); err != nil {
 		return nil, err
 	}
-	b, err := bundle.NewReader(buf).Read()
+	bndl, err := bundle.NewReader(buf).Read()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &b, nil
+	return &bndl, nil
 }
 
 func req(name string) config.Requirement {

@@ -209,6 +209,7 @@ type Builder struct {
 	excluded          []string
 	target            string
 	optimizationLevel int
+	regoVersion       *int
 	revision          string
 	revisionFunc      func(fs.FS) (string, error)
 	manifestMetadata  map[string]any
@@ -240,6 +241,15 @@ func (b *Builder) WithTarget(target string) *Builder {
 
 func (b *Builder) WithOptimizationLevel(level int) *Builder {
 	b.optimizationLevel = level
+	return b
+}
+
+// WithRegoVersion sets the Rego version (0 or 1) used to parse the policies of
+// source directories that don't set one: a directory's .manifest
+// "rego_version", or its Contribution, takes precedence. Without it, the
+// default is Rego v0.
+func (b *Builder) WithRegoVersion(v int) *Builder {
+	b.regoVersion = &v
 	return b
 }
 
@@ -339,6 +349,17 @@ func (bs *buildSources) add(prefix string, fsys fs.FS) {
 
 func (b *Builder) Build(ctx context.Context) error {
 
+	defaultRegoVersion := ast.RegoV0
+	if b.regoVersion != nil {
+		switch *b.regoVersion {
+		case 0:
+		case 1:
+			defaultRegoVersion = ast.RegoV1
+		default:
+			return fmt.Errorf("unsupported rego version %d", *b.regoVersion)
+		}
+	}
+
 	sourceMap := make(map[string]*Source, len(b.sources))
 	for _, src := range b.sources {
 		sourceMap[src.Name] = src
@@ -373,7 +394,10 @@ func (b *Builder) Build(ctx context.Context) error {
 
 	var emptyMntSrcs []mntSrc
 
+	// The bundle is compiled as Rego v1 if any of its directories is parsed as
+	// v1. A bundle without directories gets the default.
 	effectiveRegoVersion := ast.RegoV0
+	anyDir := false
 	var sourceManifests []bundle.Manifest
 	var sourceManifestNames []string // source of each entry in sourceManifests
 
@@ -400,12 +424,18 @@ func (b *Builder) Build(ctx context.Context) error {
 
 			contrib := contribs[sfs]
 
-			regoVersion := ast.RegoV0
+			regoVersion := defaultRegoVersion
 			if m, ok := readManifest(fs0); ok {
 				sourceManifests = append(sourceManifests, m)
 				sourceManifestNames = append(sourceManifestNames, next.src.Name)
-				if m.RegoVersion != nil && *m.RegoVersion == 1 {
-					regoVersion = ast.RegoV1
+				// The directory's .manifest takes precedence over the default.
+				if m.RegoVersion != nil {
+					switch *m.RegoVersion {
+					case 0:
+						regoVersion = ast.RegoV0
+					case 1:
+						regoVersion = ast.RegoV1
+					}
 				}
 			}
 			if contrib != nil && contrib.RegoVersion != nil {
@@ -416,6 +446,7 @@ func (b *Builder) Build(ctx context.Context) error {
 					regoVersion = ast.RegoV0
 				}
 			}
+			anyDir = true
 			if regoVersion == ast.RegoV1 {
 				effectiveRegoVersion = ast.RegoV1
 			}
@@ -520,6 +551,10 @@ func (b *Builder) Build(ctx context.Context) error {
 				}
 			}
 		}
+	}
+
+	if !anyDir {
+		effectiveRegoVersion = defaultRegoVersion
 	}
 
 	// For empty sources with mount prefixes, derive roots so the bundle
@@ -869,7 +904,9 @@ func extractAndTransformRego(fsys fs.FS, mnts []mount, regoVersion ast.RegoVersi
 
 	rendered := make(map[string]string, len(modules))
 	for p, m := range modules {
-		r, err := format.Ast(m)
+		// Render in the version the module was parsed in: it's parsed again,
+		// with that version, to find the bundle's roots.
+		r, err := format.AstWithOpts(m, format.Opts{RegoVersion: regoVersion})
 		if err != nil {
 			return nil, fmt.Errorf("failed to format module %s, %w", p, err)
 		}
