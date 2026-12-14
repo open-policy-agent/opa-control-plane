@@ -318,19 +318,12 @@ func TestBundleStatusPushFailed(t *testing.T) {
 	}
 }
 
-type pendingStorage struct{ calls atomic.Int32 }
+// gitBundleConfig returns a config with one bundle, test_bundle, built from a
+// git source under dir.
+func gitBundleConfig(t *testing.T, dir string) *config.Root {
+	t.Helper()
 
-func (p *pendingStorage) Upload(context.Context, io.ReadSeeker, objectstore.UploadOptions) error {
-	p.calls.Add(1)
-	return objectstore.ErrPending
-}
-
-func (*pendingStorage) Download(context.Context) (io.Reader, error) { return nil, nil }
-
-func TestBundleUploadPendingRecordsNoStatus(t *testing.T) {
-	tempDir := t.TempDir()
-
-	h := writeGitRepo(t, filepath.Join(tempDir, "remotegit"), map[string]string{
+	h := writeGitRepo(t, filepath.Join(dir, "remotegit"), map[string]string{
 		"foo.rego": "package foo\n\np := 7\n",
 	}, nil)
 
@@ -347,14 +340,71 @@ func TestBundleUploadPendingRecordsNoStatus(t *testing.T) {
 	}`, struct {
 		Path    string
 		GitHash string
-	}{Path: tempDir, GitHash: h.String()})
+	}{Path: dir, GitHash: h.String()})
 
 	cfg, err := config.Parse(bs)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return cfg
+}
 
-	storage := &pendingStorage{}
+// errStorage fails every upload with err.
+type errStorage struct {
+	err   error
+	calls atomic.Int32
+}
+
+func (e *errStorage) Upload(context.Context, io.ReadSeeker, objectstore.UploadOptions) error {
+	e.calls.Add(1)
+	return e.err
+}
+
+func (*errStorage) Download(context.Context) (io.Reader, error) { return nil, nil }
+
+func TestBundleUploadUserErrorIsUserError(t *testing.T) {
+	tempDir := t.TempDir()
+
+	cfg := gitBundleConfig(t, tempDir)
+
+	svc := service.New().
+		WithConfig(cfg).
+		WithPersistenceDir(filepath.Join(tempDir, "data")).
+		WithMigrateDB(true).
+		WithStorage(&errStorage{err: fmt.Errorf("rejected by owner: %w", objectstore.ErrUserError)}).
+		WithLogger(logging.NewLogger(logging.Config{Level: logging.LevelDebug}))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		_ = svc.Run(ctx)
+	}()
+
+	pollCtx, pollCancel := context.WithDeadline(t.Context(), time.Now().Add(10*time.Second))
+	defer pollCancel()
+
+	status := awaitBundleStatus(pollCtx, t, svc, "test_bundle")
+
+	cancel()
+	<-stopped
+
+	if status.Phase != service.BuildPhasePush.String() {
+		t.Fatalf("expected bundle phase %v but got %v", service.BuildPhasePush.String(), status.Phase)
+	}
+	if status.Status != service.BuildStateUserError.String() {
+		t.Fatalf("expected bundle status %v but got %v", service.BuildStateUserError.String(), status.Status)
+	}
+}
+
+func TestBundleUploadPendingRecordsNoStatus(t *testing.T) {
+	tempDir := t.TempDir()
+
+	cfg := gitBundleConfig(t, tempDir)
+
+	storage := &errStorage{err: objectstore.ErrPending}
 	svc := service.New().
 		WithConfig(cfg).
 		WithPersistenceDir(filepath.Join(tempDir, "data")).

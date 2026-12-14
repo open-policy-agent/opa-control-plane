@@ -313,6 +313,10 @@ func (w *BundleWorker) Execute(ctx context.Context) time.Time {
 				}
 				return time.Now().Add(errorInterval)
 			}
+			if errors.Is(err, ext_os.ErrUserError) {
+				w.log.Infof("failed to upload bundle %q: %v", w.bundleConfig.Name, err)
+				return w.report(ctx, BuildStateUserError, BuildPhasePush, resolvedRevision, startTime, err)
+			}
 			w.log.Warnf("failed to upload bundle %q: %v", w.bundleConfig.Name, err)
 			return w.report(ctx, BuildStatePushFailed, BuildPhasePush, resolvedRevision, startTime, err)
 		}
