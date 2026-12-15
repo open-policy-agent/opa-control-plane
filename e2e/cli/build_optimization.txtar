@@ -86,9 +86,13 @@ allow if {
 	data.pkg.has_permission(__local1__1)
 }
 
-is_admin if input.user = "admin"
+is_admin if {
+	input.user = "admin"
+}
 
-has_permission(__local0__3) if __local0__3 in ["read", "write", "delete"]
+has_permission(__local0__3) if {
+	__local0__3 in ["read", "write", "delete"]
+}
 -- exp/opt-level-2.rego --
 package pkg
 
