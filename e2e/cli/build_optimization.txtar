@@ -1,3 +1,9 @@
+# OPA main keeps one-line rule bodies on one line in -O=1 output
+# (open-policy-agent/opa#9668), so exp/opt-level-1.rego matches either the
+# OPA release in go.mod or OPA main, not both. Update it and remove this skip
+# once go.mod is on an OPA release that includes the change.
+skip 'optimized output differs between OPA v1.22.4 and main (open-policy-agent/opa#9668)'
+
 exec $OPACTL build --config config.d/bundle.yml --data-dir tmp --non-interactive
 ! stderr .
 ! stdout .
