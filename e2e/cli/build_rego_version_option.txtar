@@ -1,0 +1,57 @@
+# A bundle's options.rego_version sets the Rego version its policies are
+# parsed in; a source's .manifest rego_version takes precedence over it.
+exec $OPACTL build --config config.d/bundle.yml --data-dir tmp --non-interactive
+! stderr .
+! stdout .
+
+# v1 syntax without 'import rego.v1', mounted under a prefix.
+exec tar xf bundles/v1/bundle.tar.gz
+exec jq -e '.rego_version == 1 and .roots == ["mounted/rules"]' .manifest
+exists v1/rules/rules.rego
+grep 'package mounted.rules' v1/rules/rules.rego
+
+# v0 syntax in a source whose .manifest says rego_version 0.
+exec tar xf bundles/v0-manifest/bundle.tar.gz
+exec jq -e '.rego_version == 0 and .roots == ["legacy"]' .manifest
+
+-- files/sources/v1/rules/rules.rego --
+package rules
+
+rejection_reasons contains msg if {
+    msg := "test reason"
+}
+-- files/sources/v0-manifest/.manifest --
+{"rego_version":0}
+-- files/sources/v0-manifest/legacy/legacy.rego --
+package legacy
+
+p[x] { x := 1 }
+-- config.d/bundle.yml --
+bundles:
+  v1:
+    object_storage:
+      filesystem:
+        path: bundles/v1/bundle.tar.gz
+    options:
+      rego_version: 1
+    requirements:
+    - source: v1
+      path: data.rules
+      prefix: data.mounted.rules
+  v0-manifest:
+    object_storage:
+      filesystem:
+        path: bundles/v0-manifest/bundle.tar.gz
+    options:
+      rego_version: 1
+    requirements:
+    - source: v0-manifest
+sources:
+  v1:
+    directory: files/sources/v1
+    paths:
+    - rules/rules.rego
+  v0-manifest:
+    directory: files/sources/v0-manifest
+    paths:
+    - legacy/legacy.rego

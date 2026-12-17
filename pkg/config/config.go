@@ -180,11 +180,23 @@ type Options struct {
 	Optimization        *Optimization `json:"optimization,omitempty"`
 	Target              string        `json:"target,omitzero" enum:"rego,ir,plan,wasm"`
 
+	// RegoVersion (0 or 1) sets the Rego version used to parse the bundle's
+	// policies. A source directory's .manifest "rego_version" takes precedence
+	// over it, for that directory. Unset, policies are parsed as Rego v0.
+	RegoVersion *int `json:"rego_version,omitempty" minimum:"0" maximum:"1"`
+
 	_ struct{} `additionalProperties:"false"`
 }
 
 func (o Options) Empty() bool {
 	return o == Options{}
+}
+
+func (o Options) Equal(other Options) bool {
+	return o.NoDefaultStackMount == other.NoDefaultStackMount &&
+		internalutil.PtrEqual(o.Optimization, other.Optimization) &&
+		o.Target == other.Target &&
+		internalutil.PtrEqual(o.RegoVersion, other.RegoVersion)
 }
 
 // BundleStatus represents the build status of a bundle.
@@ -603,7 +615,8 @@ func (s *Bundle) Equal(other *Bundle) bool {
 			s.ObjectStorage.Equal(&other.ObjectStorage) &&
 			s.Requirements.Equal(other.Requirements) &&
 			s.ExcludedFiles.Equal(other.ExcludedFiles) &&
-			s.Interval == other.Interval
+			s.Interval == other.Interval &&
+			s.Options.Equal(other.Options)
 	})
 }
 
