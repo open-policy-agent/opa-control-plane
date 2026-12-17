@@ -65,6 +65,7 @@ type Service struct {
 	log            *logging.Logger
 	noninteractive bool
 	migrateDB      bool
+	initMutex      sync.Mutex
 	initialized    bool
 	storage        ext_os.ObjectStorage
 	secretFactory  pkgsync.SecretProviderFactory
@@ -268,6 +269,8 @@ func (s *Service) WithSecretProviderFactory(factory pkgsync.SecretProviderFactor
 }
 
 func (s *Service) Init(ctx context.Context) error {
+	s.initMutex.Lock()
+	defer s.initMutex.Unlock()
 	if s.initialized {
 		return nil
 	}
@@ -330,6 +333,49 @@ shutdown:
 
 func (s *Service) Report() *Report {
 	return s.report
+}
+
+// BuildBundle builds one bundle of a tenant once and returns the status of the
+// build. A failed build is a Status, recorded like any other run; an error means
+// it could not be attempted. Calls for the same bundle must not overlap, and a
+// service that calls Run must not call BuildBundle: both use the same directory
+// for a bundle.
+func (s *Service) BuildBundle(ctx context.Context, tenant, name string) (Status, error) {
+	if err := s.Init(ctx); err != nil {
+		return Status{}, err
+	}
+
+	b, err := s.database.GetBundle(ctx, internalPrincipal, tenant, name)
+	if err != nil {
+		return Status{}, fmt.Errorf("get bundle %q of tenant %q: %w", name, tenant, err)
+	}
+
+	stacks, _, err := s.database.ListStacks(ctx, internalPrincipal, tenant, database.ListOptions{})
+	if err != nil {
+		return Status{}, fmt.Errorf("list stacks of tenant %q: %w", tenant, err)
+	}
+
+	sourceDefs, err := s.requiredSources(ctx, tenant, b, stacks)
+	if err != nil {
+		return Status{}, fmt.Errorf("load sources of bundle %q of tenant %q: %w", name, tenant, err)
+	}
+	sourceDefsByName := make(map[string]*config.Source, len(sourceDefs))
+	for _, src := range sourceDefs {
+		sourceDefsByName[src.Name] = src
+	}
+
+	w, failure := s.newBundleWorker(ctx, tenant, b, sourceDefs, sourceDefsByName, stacks, progress.New(true, 1, "building bundle"))
+	if failure != nil {
+		if _, err := s.database.UpsertBundleStatus(ctx, tenant, name, database.SentinelRevision,
+			BuildPhaseSync.String(), failure.State.String(), failure.Message); err != nil {
+			s.log.Warnf("failed to track bundle status %q: %v", name, err)
+		}
+		return *failure, nil
+	}
+
+	w.WithSingleShot(true).Execute(ctx)
+
+	return w.status, nil
 }
 
 func (s *Service) Ready(context.Context) error {
@@ -506,105 +552,13 @@ func (s *Service) launchWorkers(ctx context.Context) {
 				continue
 			}
 
-			s.log.Debugf("(re)starting worker for bundle: %s (%s)", b.Name, tenant)
-			root := newSource(b.Name).AddRequirements(b.Requirements)
-
-			for _, stack := range stacks {
-				if stack.Selector.Matches(b.Labels) && !stack.ExcludeSelector.PtrMatches(b.Labels) {
-					reqs := make([]config.Requirement, len(stack.Requirements))
-					for i, req := range stack.Requirements {
-						if !b.Options.NoDefaultStackMount && // per-bundle opt-out not set
-							(req.AutoMount == nil || *req.AutoMount) { // per-source override is unset or true
-							req.Prefix = addPrefix(defaultStackMountPrefix, stack.Name, req.Prefix)
-						}
-						reqs[i] = req
-					}
-					root = root.AddRequirements(reqs)
-				}
-			}
-
-			deps, overrides, conflicts := getDeps(root.Requirements, sourceDefsByName)
-			if len(conflicts) > 0 {
-				sorted := slices.Collect(maps.Keys(conflicts))
-				sort.Strings(sorted)
-				var extra string
-				if len(sorted) > 1 {
-					extra = fmt.Sprintf(" (along with %d other sources)", len(sorted)-1)
-				}
+			w, failure := s.newBundleWorker(ctx, tenant, b, sourceDefs, sourceDefsByName, stacks, bar)
+			if failure != nil {
 				// NB(sr): As of now, `failures` is only used for single-shot mode, and that's not a
 				// multi-tenant use cases (I think). So let's ignore the possibility of clashes for the
 				// same bundle name here.
-				failures[b.Name] = Status{State: BuildStateConfigError, Message: fmt.Sprintf("requirements on %q (%s) conflict%s", sorted[0], tenant, extra)}
+				failures[b.Name] = *failure
 				continue
-			}
-
-			// Analyze revision to determine which metadata fields are needed per source
-			metadataFields := make(map[string][]string)
-			if b.Revision != "" {
-				refs, _, err := extractRevisionRefs(b.Revision)
-				if err != nil {
-					s.log.Debugf("failed to analyze revision references for bundle %q, computing all metadata: %v", b.Name, err)
-				} else {
-					for _, ref := range refs {
-						metadataFields[ref.SourceName] = ref.Fields
-					}
-				}
-			}
-
-			syncs := []sourceSynchronizer{}
-			sources := []*builder.Source{&root.Source}
-			bundleDir := join(s.persistenceDir, md5sum(bName))
-			tenantProvider := s.secretProviderForTenant(ctx, tenant)
-
-			builtins, err := s.builtinProviders()
-			if err != nil {
-				failures[b.Name] = Status{State: BuildStateInternalError, Message: fmt.Sprintf("built-in source types: %v", err)}
-				continue
-			}
-
-			var srcErr error
-			for _, dep := range deps {
-				// NB(sr): dep.Name could contain a `:` which cause build errors in OPA's bundle build machinery
-				srcDir := join(bundleDir, "sources", ocp_fs.Escape(dep.Name))
-
-				src := newSource(dep.Name).
-					SyncBuiltin(&syncs, dep.Builtin, s.builtinFS, join(srcDir, "builtin")).
-					SyncSourceSQL(&syncs, dep.ID, dep.Name, &s.database, join(srcDir, "database"), metadataFields[dep.Name]).
-					SyncDatasources(ctx, builtins, &syncs, dep.Name, dep.Datasources, join(srcDir, "datasources"), tenantProvider, metadataFields[dep.Name]).
-					SyncGit(ctx, builtins, &syncs, dep.Name, dep.Git, join(srcDir, "repo"), overrides[dep.Name], tenantProvider).
-					SyncProviders(ctx, s.providers, &syncs, dep.Name, dep.Providers, join(srcDir, "providers"), tenantProvider, metadataFields[dep.Name], s.log).
-					AddRequirements(dep.Requirements)
-				if src.err != nil {
-					srcErr = fmt.Errorf("source %q: %w", dep.Name, src.err)
-					break
-				}
-
-				sources = append(sources, &src.Source)
-			}
-			if srcErr != nil {
-				failures[b.Name] = Status{State: BuildStateConfigError, Message: srcErr.Error()}
-				continue
-			}
-
-			w := NewBundleWorker(bundleDir, b, sourceDefs, stacks, s.log, bar).
-				WithSources(sources).
-				WithSynchronizers(syncs).
-				WithInterval(b.Interval).
-				WithSingleShot(s.singleShot).
-				WithDatabase(s.Database()).
-				WithTenant(tenant).
-				WithMetrics(s.metrics)
-
-			if s.storage != nil {
-				w.WithStorage(s.storage)
-			} else {
-				storage, err := s3.New(ctx, b.ObjectStorage)
-				if err != nil {
-					s.log.Errorf("error creating object storage client: %s", err.Error())
-					failures[b.Name] = Status{State: BuildStateConfigError, Message: fmt.Sprintf("object storage: %v", err)}
-					continue
-				}
-				w.WithStorage(storage)
 			}
 
 			s.pool.Add(ctx, w.Execute)
@@ -614,6 +568,150 @@ func (s *Service) launchWorkers(ctx context.Context) {
 	}
 
 	s.failures = failures
+}
+
+// requiredSources loads the sources a bundle needs: those required by the bundle
+// and by the stacks that apply to it, and what they require in turn. A missing
+// source is left out, as getDeps skips it.
+func (s *Service) requiredSources(ctx context.Context, tenant string, b *config.Bundle, stacks []*config.Stack) ([]*config.Source, error) {
+	var queue []string
+	enqueue := func(rs config.Requirements) {
+		for _, r := range rs {
+			if r.Source != nil {
+				queue = append(queue, *r.Source)
+			}
+		}
+	}
+
+	enqueue(b.Requirements)
+	for _, stack := range stacks {
+		if stack.Selector.Matches(b.Labels) && !stack.ExcludeSelector.PtrMatches(b.Labels) {
+			enqueue(stack.Requirements)
+		}
+	}
+
+	seen := make(map[string]struct{})
+	var srcs []*config.Source
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+
+		src, err := s.database.GetSource(ctx, internalPrincipal, tenant, name)
+		if errors.Is(err, database.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		srcs = append(srcs, src)
+		enqueue(src.Requirements)
+	}
+
+	return srcs, nil
+}
+
+// newBundleWorker builds the worker for one bundle. A configuration problem comes
+// back as a failure status instead of a worker.
+func (s *Service) newBundleWorker(ctx context.Context, tenant string, b *config.Bundle, sourceDefs []*config.Source, sourceDefsByName map[string]*config.Source, stacks []*config.Stack, bar *progress.Bar) (*BundleWorker, *Status) {
+	s.log.Debugf("(re)starting worker for bundle: %s (%s)", b.Name, tenant)
+	root := newSource(b.Name).AddRequirements(b.Requirements)
+
+	for _, stack := range stacks {
+		if stack.Selector.Matches(b.Labels) && !stack.ExcludeSelector.PtrMatches(b.Labels) {
+			reqs := make([]config.Requirement, len(stack.Requirements))
+			for i, req := range stack.Requirements {
+				if !b.Options.NoDefaultStackMount && // per-bundle opt-out not set
+					(req.AutoMount == nil || *req.AutoMount) { // per-source override is unset or true
+					req.Prefix = addPrefix(defaultStackMountPrefix, stack.Name, req.Prefix)
+				}
+				reqs[i] = req
+			}
+			root = root.AddRequirements(reqs)
+		}
+	}
+
+	deps, overrides, conflicts := getDeps(root.Requirements, sourceDefsByName)
+	if len(conflicts) > 0 {
+		sorted := slices.Collect(maps.Keys(conflicts))
+		sort.Strings(sorted)
+		var extra string
+		if len(sorted) > 1 {
+			extra = fmt.Sprintf(" (along with %d other sources)", len(sorted)-1)
+		}
+		return nil, &Status{State: BuildStateConfigError, Message: fmt.Sprintf("requirements on %q (%s) conflict%s", sorted[0], tenant, extra)}
+	}
+
+	// Analyze revision to determine which metadata fields are needed per source
+	metadataFields := make(map[string][]string)
+	if b.Revision != "" {
+		refs, _, err := extractRevisionRefs(b.Revision)
+		if err != nil {
+			s.log.Debugf("failed to analyze revision references for bundle %q, computing all metadata: %v", b.Name, err)
+		} else {
+			for _, ref := range refs {
+				metadataFields[ref.SourceName] = ref.Fields
+			}
+		}
+	}
+
+	syncs := []sourceSynchronizer{}
+	sources := []*builder.Source{&root.Source}
+	bundleDir := join(s.persistenceDir, md5sum(tenant+"_"+b.Name))
+	tenantProvider := s.secretProviderForTenant(ctx, tenant)
+
+	builtins, err := s.builtinProviders()
+	if err != nil {
+		return nil, &Status{State: BuildStateInternalError, Message: fmt.Sprintf("built-in source types: %v", err)}
+	}
+
+	var srcErr error
+	for _, dep := range deps {
+		// NB(sr): dep.Name could contain a `:` which cause build errors in OPA's bundle build machinery
+		srcDir := join(bundleDir, "sources", ocp_fs.Escape(dep.Name))
+
+		src := newSource(dep.Name).
+			SyncBuiltin(&syncs, dep.Builtin, s.builtinFS, join(srcDir, "builtin")).
+			SyncSourceSQL(&syncs, dep.ID, dep.Name, &s.database, join(srcDir, "database"), metadataFields[dep.Name]).
+			SyncDatasources(ctx, builtins, &syncs, dep.Name, dep.Datasources, join(srcDir, "datasources"), tenantProvider, metadataFields[dep.Name]).
+			SyncGit(ctx, builtins, &syncs, dep.Name, dep.Git, join(srcDir, "repo"), overrides[dep.Name], tenantProvider).
+			SyncProviders(ctx, s.providers, &syncs, dep.Name, dep.Providers, join(srcDir, "providers"), tenantProvider, metadataFields[dep.Name], s.log).
+			AddRequirements(dep.Requirements)
+		if src.err != nil {
+			srcErr = fmt.Errorf("source %q: %w", dep.Name, src.err)
+			break
+		}
+
+		sources = append(sources, &src.Source)
+	}
+	if srcErr != nil {
+		return nil, &Status{State: BuildStateConfigError, Message: srcErr.Error()}
+	}
+
+	w := NewBundleWorker(bundleDir, b, sourceDefs, stacks, s.log, bar).
+		WithSources(sources).
+		WithSynchronizers(syncs).
+		WithInterval(b.Interval).
+		WithSingleShot(s.singleShot).
+		WithDatabase(s.Database()).
+		WithTenant(tenant).
+		WithMetrics(s.metrics)
+
+	if s.storage != nil {
+		w.WithStorage(s.storage)
+	} else {
+		storage, err := s3.New(ctx, b.ObjectStorage)
+		if err != nil {
+			s.log.Errorf("error creating object storage client: %s", err.Error())
+			return nil, &Status{State: BuildStateConfigError, Message: fmt.Sprintf("object storage: %v", err)}
+		}
+		w.WithStorage(storage)
+	}
+
+	return w, nil
 }
 
 func (s *Service) secretProviderForTenant(ctx context.Context, tenant string) pkgsync.SecretProvider {
