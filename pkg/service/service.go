@@ -97,6 +97,7 @@ const (
 	BuildStateBuildFailed
 	BuildStatePushFailed
 	BuildStateCancelled
+	BuildStatePending
 )
 
 const (
@@ -126,6 +127,8 @@ func (s BuildState) String() string {
 		return "PUSH_FAILED"
 	case BuildStateCancelled:
 		return "CANCELLED"
+	case BuildStatePending:
+		return "PENDING"
 	default:
 		return "UNKNOWN"
 	}

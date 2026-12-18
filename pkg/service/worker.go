@@ -311,6 +311,9 @@ func (w *BundleWorker) Execute(ctx context.Context) time.Time {
 				// reports the outcome.
 				w.log.Infof("Bundle %q upload still pending.", w.bundleConfig.Name)
 				if w.singleShot {
+					// Keep die() from recording a cancellation.
+					w.status = Status{State: BuildStatePending, Message: "upload still pending"}
+					w.reported = true
 					return w.die(ctx)
 				}
 				return time.Now().Add(errorInterval)
