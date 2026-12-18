@@ -154,6 +154,23 @@ func TestBuildBundle_FailedUploadIsAStatus(t *testing.T) {
 	}
 }
 
+func TestBuildBundle_PendingUploadIsNotRecorded(t *testing.T) {
+	dir := t.TempDir()
+	svc := newBuildBundleService(t, gitBundleConfig(t, dir), dir, &errStorage{err: objectstore.ErrPending})
+
+	status, err := svc.BuildBundle(t.Context(), "default", "test_bundle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.State != service.BuildStatePending {
+		t.Fatalf("expected %v, got %v: %s", service.BuildStatePending, status.State, status.Message)
+	}
+
+	if latest, err := svc.Database().GetLatestBundleStatus(t.Context(), "internal", "default", "test_bundle"); err == nil && latest != nil {
+		t.Fatalf("expected no recorded status for a pending upload, got %s", latest.Status)
+	}
+}
+
 func TestBuildBundle_ConfigErrorIsRecorded(t *testing.T) {
 	dir := t.TempDir()
 
