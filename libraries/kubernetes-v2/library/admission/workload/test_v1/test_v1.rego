@@ -343,6 +343,21 @@ test_all_registries {
 	res.whitelist == {"": [], "hooli.com": []}
 }
 
+test_all_registries_global_object {
+	workload := {
+		"apiVersion": "example.com/v1",
+		"kind": "ClusterWorkload",
+		"metadata": {"name": "frontend"},
+		"spec": {"template": {"spec": {"containers": [{
+			"image": "hooli.com/nginx:v1.0.0",
+			"name": "nginx",
+		}]}}},
+	}
+
+	res := v1.all_registries with data.kubernetes.resources.clusterworkloads.frontend as workload
+	res.whitelist == {"hooli.com": []}
+}
+
 ###################
 # Repository safety (globs)
 
