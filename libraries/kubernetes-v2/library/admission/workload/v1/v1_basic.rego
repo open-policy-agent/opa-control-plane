@@ -128,7 +128,7 @@ monitor_all_registries[x] {
 
 monitor_all_registries[x] {
 	data.library.v1.kubernetes.monitor.v2.global_objects[[resource, params]]
-	wrapped := data.library.v1.kubernetes.utils.v1.admission_with_namespace(resource, params)
+	wrapped := data.library.v1.kubernetes.utils.v1.admission_no_namespace(resource, params)
 	input_all_registries[x] with input as wrapped
 }
 
